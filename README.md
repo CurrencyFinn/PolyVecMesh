@@ -46,7 +46,7 @@ if __name__ == "__main__":
     pvm = pvm(vtmFile)
 
     _, ax = plt.subplots(figsize=(10, 10))
-    meshLines = pvm.createCollection("internalMesh")
+    meshLines = pvm.create_collection("internalMesh")
 
     poly = PolyCollection(meshLines, closed=False, linewidths=0.5,   facecolors='white', edgecolors="k", linewidths=0.5)
     ax.add_collection(poly, autolim=True)
@@ -56,25 +56,6 @@ if __name__ == "__main__":
 
     plt.show()
 ```
-
-## TODO
-
-### Functionality
-- [ ] Smarter detection of cells outside the slice plane when using implicit clipping
-    - e.g., pre-filter points with a large deviation from the normal
-    - introduce a `maxDistanceOffSlice` threshold
-- [ ] Auto-detect `maxDistanceOffSlice` (essentially a custom slicing tool)
-- [ ] Include off-normal 2D plane creation, now only a plane can be made in the mesh aligned with the axis
-    - e.g., rotate all points until it is aligned with the axis to remove excess points.
-- [ ] PyPI installation
-
-### Optimization
-- [ ] -
-
-### Bugs
-- [ ] In `debug_plot`, the `self.colors` list is not updated when unwanted faces are removed.
-- [ ] Boundary layer faces not all showing, and some faces are removed.
-
 ## License
 
 [MIT](https://github.com/CurrencyFinn/PolyVecMesh/blob/main/LICENSE)
