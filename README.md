@@ -17,6 +17,10 @@ This enables high-resolution, scalable mesh figures, something that is not easil
 
 ## Mesh Visualisations
 
+<p align="center">
+  <img src="examples/imgs/multi_coil_comparison.svg" alt="Multi Coil Comparison" style="width:100%;">
+</p>
+
 <p align="center"> 
   <img src="examples/imgs/motorBike.svg" alt="Motor Bike Mesh" style="width:67.97%;"> 
   <img src="examples/imgs/coilTop.svg" alt="Coil Top Mesh" style="width:29.03%;"> 
