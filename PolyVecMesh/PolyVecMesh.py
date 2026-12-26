@@ -5,6 +5,8 @@ from matplotlib.collections import PolyCollection
 import math
 from numba import jit
 import os
+from collections import deque
+ 
 
 ### TODO
 ### Functionality
@@ -40,11 +42,8 @@ class PolyVecMesh:
     ----------
     region : dict
         Dict from all mesh names including all reference data, such as points etc.
-    allCellCollection : list
-        Collection of 2D points per face (polyhedra) or per cell (hexahedra)
-        to be drawn with matplotlib LineCollection.
     colors : list
-        List of colors corresponding to `allCellCollection` segments.
+        List of colors corresponding to `polygons` segments.
     basedir : string
         Relative directory from vtm filename.
     names : list
@@ -83,7 +82,6 @@ class PolyVecMesh:
         for region in self.regions:
             self.sliceOrigin = sliceOrigin
             self.normalPlaneDirection = normalPlaneDirection
-            self.allCellCollection = []
             self.colors = None
 
             self.loadVTU(region)
@@ -201,26 +199,30 @@ class PolyVecMesh:
                 "normalPlaneDirection":normalPlaneDirection,
             }
         
-    def generateCellLines(self, cellPoints, cellIndex):
+    def generate_cell_lines(self, cellPoints, cellIndex):
         """Extracts and projects the 3D points of a given cell (polyhedron or hexahedron) onto 2D, generating line segments for visualization and optionally assigning debug colors"""
         # VTK_POLYHEDRON (42) ### Do not use cellPoints but create all faces
+        allPts3D = []
         if self.cellTypes[cellIndex] == 42:
             faceOffsetValue = self.faceOffsets[cellIndex]
             if faceOffsetValue >= len(self.faces):
-                return
+                return []
             nFaces = self.faces[faceOffsetValue]
             idx = faceOffsetValue + 1   # first face starts after nFaces
 
-            allPts3D = []
             for _ in range(nFaces): # Go through each face closing
                 nVerts = self.faces[idx]
                 verts = self.faces[idx+1:idx+1+nVerts]
                 pts3D = self.points[verts]
-                allPts3D.append(pts3D)
                 normal = self.plane_normal(pts3D)  
-                if self.is_axis_aligned(normal[self.normalPlaneDirection], strict=False): # TODO leaves unwanted slivers motorBike case
+                if self.is_axis_aligned(
+                    normal[self.normalPlaneDirection],
+                    tol=self.tol,
+                    strict=True,
+                    planeSide=self.planeSide
+                ): # TODO leaves unwanted slivers motorBike case
                     pts3D = np.vstack([pts3D, pts3D[0]])  # close this face polygon
-                    self.allCellCollection.append(pts3D)
+                    allPts3D.append(pts3D)
                     if self.debug:
                         self.colors.append('red')
                 idx += 1 + nVerts
@@ -240,7 +242,7 @@ class PolyVecMesh:
             '''
 
         # VTK_HEXAHEDRON (12)
-        if self.cellTypes[cellIndex] == 12 and len(cellPoints) == 8:
+        elif self.cellTypes[cellIndex] == 12 and len(cellPoints) == 8:
             cell_center = cellPoints.mean(axis=0)
             for face in self.facesHexaHedral: # Go through each face closing
                 pts3D = cellPoints[face]
@@ -251,13 +253,20 @@ class PolyVecMesh:
                     normal = -normal   
                     #print("wrong normal")
 
-                if self.is_axis_aligned(normal[self.normalPlaneDirection], strict=True, planeSide=self.planeSide): 
+                if self.is_axis_aligned(
+                    normal[self.normalPlaneDirection],
+                    tol=self.tol,
+                    strict=True,
+                    planeSide=self.planeSide
+                ):
                     pts3D = np.vstack([pts3D, pts3D[0]])  # close the hexahedral
-                    self.allCellCollection.append(pts3D)
+                    allPts3D.append(pts3D)
                     if self.debug:
                         self.colors.append('black')
         else:
             Warning("Unsupported VTK type skipping")
+        
+        return allPts3D
 
     @staticmethod
     def unique_ragged(list_):
@@ -382,7 +391,331 @@ class PolyVecMesh:
             return abs(normalComponent - 1.0) <= tol or abs(normalComponent + 1.0) <= tol
 
 
-    def createCollection(self, regionName, maxDistanceOffSlice=np.inf):
+    def get_cell_faces(self, cell_index):
+        """Return the faces of a cell as lists of global VTK point IDs."""
+
+        cell_type = self.cellTypes[cell_index]
+
+        if cell_type == 12:  # VTK_HEXAHEDRON
+            start = self.offsets[cell_index]
+            end = self.offsets[cell_index + 1]
+            point_ids = self.connectivity[start:end]
+
+            if len(point_ids) != 8:
+                return []
+
+            return [
+                point_ids[face].tolist()
+                for face in self.facesHexaHedral
+            ]
+
+        elif cell_type == 42:  # VTK_POLYHEDRON
+            end = int(self.faceOffsets[cell_index])
+
+            if end < 0 or end > len(self.faces):
+                return []
+
+            # VTK faceoffsets are cumulative end offsets.
+            # Find the previous valid end offset.
+            start = 0
+            for i in range(cell_index - 1, -1, -1):
+                if self.faceOffsets[i] >= 0:
+                    start = self.faceOffsets[i]
+                    break
+
+            face_data = self.faces[start:end]
+
+            if len(face_data) == 0:
+                return []
+
+            faces = []
+            idx = 1
+            n_faces = face_data[0]
+
+            for _ in range(n_faces):
+                n_vertices = face_data[idx]
+                face_ids = face_data[idx + 1:idx + 1 + n_vertices]
+
+                if len(face_ids) != n_vertices:
+                    return []
+
+                faces.append(face_ids.tolist())
+                idx += n_vertices + 1
+
+            return faces
+
+        return []
+
+    
+    def get_parallel_faces(self, cell_index, normal_tol=1e-3):
+        """Return all faces parallel to the slicing plane."""
+
+        faces = self.get_cell_faces(cell_index)
+        axis = self.normalPlaneDirection
+
+        parallel_faces = []
+
+        for face_ids in faces:
+
+            pts = self.points[face_ids]
+
+            if len(pts) < 3:
+                continue
+
+            normal = self.plane_normal(pts)
+
+            if abs(abs(normal[axis]) - 1.0) <= normal_tol:
+
+                parallel_faces.append({
+                    "ids": face_ids,
+                    "coordinate": np.mean(pts[:, axis])
+                })
+
+        return parallel_faces
+
+
+    @staticmethod
+    def get_face_edges(face_ids):
+        """Return undirected edges using global point IDs."""
+
+        edges = set()
+
+        n = len(face_ids)
+
+        for i in range(n):
+            a = int(face_ids[i])
+            b = int(face_ids[(i + 1) % n])
+
+            edges.add(tuple(sorted((a, b))))
+
+        return edges
+
+
+    def grow_from_seeds(self, regionName, seed_points,
+                    normal_tol=1e-3,
+                    max_transition_distance=np.inf):
+        """
+        Grow connected face regions from multiple seed points.
+
+        All seeds share the same visited-face sets, preventing the
+        same connected region from being extracted more than once.
+
+        Returns
+        -------
+        polygons : list
+        """
+
+        # Load region.
+        if regionName not in self.regions:
+            raise ValueError(
+                f"Unknown region '{regionName}', available region names: {self.names}"
+            )
+
+        region = self.regions[regionName]
+
+        self.nCells = region["nCells"]
+        self.points = region["points"]
+        self.connectivity = region["connectivity"]
+        self.offsets = region["offsets"]
+        self.cellTypes = region["cellTypes"]
+        self.faces = region["faces"]
+        self.faceOffsets = region["faceOffsets"]
+        self.sliceOrigin = region["sliceOrigin"]
+        self.normalPlaneDirection = region["normalPlaneDirection"]
+
+        axis = self.normalPlaneDirection
+        self.sliceCoordinate = self.sliceOrigin[axis]
+
+        # Find cells incident to each mesh point.
+        point_to_cells = {}
+
+        for cell_index in range(self.nCells):
+
+            start = self.offsets[cell_index]
+            end = self.offsets[cell_index + 1]
+
+            for point_id in self.connectivity[start:end]:
+                point_to_cells.setdefault(int(point_id), []).append(cell_index)
+
+        # Extract candidate faces and build edge connectivity once.
+        cell_faces = {}
+        edge_to_faces = {}
+
+        for cell_index in range(self.nCells):
+
+            faces = self.get_parallel_faces(
+                cell_index,
+                normal_tol=normal_tol
+            )
+
+            if not faces:
+                continue
+
+            cell_faces[cell_index] = faces
+
+            for face_index, face in enumerate(faces):
+
+                face_key = (cell_index, face_index)
+
+                for edge in self.get_face_edges(face["ids"]):
+                    edge_to_faces.setdefault(edge, []).append(face_key)
+
+        # Shared between all seed points.
+        visited_faces = set()
+        visited_face_keys = set()
+        
+        # Convert the faces of this region into 2D polygons.
+        polygons = []
+
+        # Process each seed.
+        for seed_point in seed_points:
+
+            seed_point = np.asarray(seed_point, dtype=float)
+
+            if seed_point.size == 3:
+                seed_projected = np.delete(seed_point, axis)
+            elif seed_point.size == 2:
+                seed_projected = seed_point
+            else:
+                raise ValueError(
+                    "Each seed point must contain 2 or 3 coordinates."
+                )
+
+            # Find nearest mesh point in the projected plane.
+            projected_points = np.delete(self.points, axis, axis=1)
+
+            distances = np.linalg.norm(
+                projected_points - seed_projected,
+                axis=1
+            )
+
+            seed_point_id = int(np.argmin(distances))
+
+            incident_cells = point_to_cells.get(seed_point_id, [])
+
+            # Find candidate faces belonging to incident cells.
+            seed_candidates = [
+                (cell_index, face_index)
+                for cell_index in incident_cells
+                if cell_index in cell_faces
+                for face_index in range(len(cell_faces[cell_index]))
+            ]
+
+            if not seed_candidates:
+                continue
+
+            # Select the face closest to the original slicing plane.
+            seed_cell, seed_face_index = min(
+                seed_candidates,
+                key=lambda key: abs(
+                    cell_faces[key[0]][key[1]]["coordinate"] -
+                    self.sliceCoordinate
+                )
+            )
+
+            seed_face = (seed_cell, seed_face_index)
+
+            seed_ids = cell_faces[seed_cell][seed_face_index]["ids"]
+            seed_geometry = tuple(sorted(map(int, seed_ids)))
+
+            # This seed belongs to a region already extracted.
+            if seed_face in visited_faces or seed_geometry in visited_face_keys:
+                continue
+
+            # Grow the connected region.
+            queue = deque([seed_face])
+
+            visited_faces.add(seed_face)
+            visited_face_keys.add(seed_geometry)
+
+            region_faces = []
+
+            while queue:
+
+                current_cell, current_face_index = queue.popleft()
+                current_face_key = (current_cell, current_face_index)
+
+                region_faces.append(current_face_key)
+
+                current_face = cell_faces[current_cell][current_face_index]
+
+                # Find neighbouring faces through shared edges.
+                neighbours = set()
+
+                for edge in self.get_face_edges(current_face["ids"]):
+
+                    for neighbour in edge_to_faces.get(edge, []):
+
+                        if neighbour not in visited_faces:
+                            neighbours.add(neighbour)
+
+                # Select the closest face in each neighbouring cell.
+                neighbour_cells = set(
+                    cell_index for cell_index, _ in neighbours
+                    if cell_index != current_cell
+                )
+
+                for neighbour_cell in neighbour_cells:
+
+                    candidates = [
+                        face_index
+                        for cell_index, face_index in neighbours
+                        if cell_index == neighbour_cell
+                    ]
+
+                    best_face_index = min(
+                        candidates,
+                        key=lambda i: abs(
+                            cell_faces[neighbour_cell][i]["coordinate"] -
+                            current_face["coordinate"]
+                        )
+                    )
+
+                    neighbour_face = cell_faces[neighbour_cell][best_face_index]
+
+                    normal_distance = abs(
+                        neighbour_face["coordinate"] -
+                        current_face["coordinate"]
+                    )
+
+                    if normal_distance > max_transition_distance:
+                        continue
+
+                    neighbour_key = (neighbour_cell, best_face_index)
+
+                    if neighbour_key in visited_faces:
+                        continue
+
+                    geometry_key = tuple(
+                        sorted(map(int, neighbour_face["ids"]))
+                    )
+
+                    # Avoid processing the same geometric face twice.
+                    if geometry_key in visited_face_keys:
+                        visited_faces.add(neighbour_key)
+                        continue
+
+                    visited_faces.add(neighbour_key)
+                    visited_face_keys.add(geometry_key)
+
+                    queue.append(neighbour_key)
+
+
+
+            for cell_index, face_index in region_faces:
+
+                face_ids = cell_faces[cell_index][face_index]["ids"]
+
+                pts3D = self.points[face_ids]
+                pts2D = np.delete(pts3D, axis, axis=1)
+
+                pts2D = np.vstack((pts2D, pts2D[0]))
+
+                polygons.append(pts2D)
+
+        return polygons
+
+    def create_collection(self, regionName, maxDistanceOffSlice=np.inf):
         if regionName not in self.names:
             raise ValueError(f"Unknown region '{regionName}', available region names:, self.names")
         """
@@ -397,6 +730,7 @@ class PolyVecMesh:
 
         Returns
         -------
+        polygons :
         list of np.ndarray
             List of 2D line segments representing the cell edges for plotting.
         """
@@ -410,8 +744,6 @@ class PolyVecMesh:
         self.faceOffsets = self.regions[regionName]["faceOffsets"]
         self.sliceOrigin = self.regions[regionName]["sliceOrigin"]
         self.normalPlaneDirection = self.regions[regionName]["normalPlaneDirection"]
-        self.allCellCollection = []
-
 
         if self.debug:
             self.colors = []
@@ -419,6 +751,7 @@ class PolyVecMesh:
         # Build line segments for 2D top view
         self.sliceCoordinate =  self.sliceOrigin[self.normalPlaneDirection]
 
+        points3DList = []
         for i in range(self.nCells):
             # Get cell-local connectivity (list of global point ids for this cell) 
             cell_start = self.offsets[i]
@@ -433,31 +766,29 @@ class PolyVecMesh:
             if np.any(notInSlice):
                 continue 
 
-            self.generateCellLines(cellPoints, i)
+            points3DList.extend(self.generate_cell_lines(cellPoints, i))
         
         # Sort faces along normalPlaneDirection so that the near-to-far ordering is preserved.
         # unique_ragged() will then eliminate duplicate faces on the opposite side.
         # After deduplication, reverse the list so that rendering draws the nearest faces last.
-        averageFaceHeight = np.array([np.average(face[:, self.normalPlaneDirection], axis=0) for face in self.allCellCollection])
+        averageFaceHeight = np.array([np.average(face[:, self.normalPlaneDirection], axis=0) for face in points3DList])
         heightMapIndices = np.argsort(averageFaceHeight)
         if self.planeSide == 1:
             heightMapIndices = heightMapIndices[::-1]
 
-        self.allCellCollection = [self.allCellCollection[i] for i in heightMapIndices]
-        self.allCellCollection =  [np.delete(face, self.normalPlaneDirection, axis=1) for face in self.allCellCollection]
-        
-        # reduce the number of draw calls by only selecting unique points some may overlap in normalPlaneDirection
-        self.allCellCollection = self.unique_ragged(self.allCellCollection) 
-        self.allCellCollection = self.allCellCollection[::-1]
+        polygons = self.unique_ragged([
+            np.delete(points3DList[i], self.normalPlaneDirection, axis=1)
+            for i in heightMapIndices
+        ])[::-1]
 
-        return self.allCellCollection
+        return polygons
 
     def debug_plot(self):
         """Example function to visualize and debug the extracted VTU mesh slice."""
         self.debug = 1 # overwrite the debug option
         _, ax = plt.subplots(figsize=(10,10))
         for name in self.names:
-            meshLines = self.createCollection(name)
+            meshLines = self.create_collection(name)
             poly = PolyCollection(meshLines, closed=False, edgecolors=self.colors, facecolors='white', linewidths=0.5)
             ax.add_collection(poly, autolim=True)
             ax.autoscale(enable=True, tight=True)
